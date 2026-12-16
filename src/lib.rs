@@ -119,7 +119,9 @@ impl Remote {
             .arg(format!("UserKnownHostsFile={}", self.known_hosts.display()))
             // Keeps ssh's own notices out of command output (a command's JSON).
             .args(["-o", "LogLevel=ERROR"])
-            .args(["-o", "ConnectTimeout=5"]);
+            // A loaded guest can take more than five seconds to send sshd's banner while
+            // another install step uses the disk and CPU.
+            .args(["-o", "ConnectTimeout=30"]);
         ssh
     }
 
