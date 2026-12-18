@@ -80,10 +80,24 @@ pub struct Remote {
     login: Login,
     /// This connection's known-hosts file, removed on drop.
     known_hosts: PathBuf,
+    /// OpenSSH ControlMaster socket path (short to stay within sun_path's 108-byte limit).
+    control_path: PathBuf,
 }
 
 impl Drop for Remote {
     fn drop(&mut self) {
+        if self.control_path.exists() {
+            let _ = Command::new("ssh")
+                .args(["-F", "/dev/null", "-S"])
+                .arg(&self.control_path)
+                .args(["-O", "exit", "-o", "LogLevel=ERROR"])
+                .arg(self.destination())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let _ = std::fs::remove_file(&self.control_path);
+        }
         if let Err(err) = std::fs::remove_file(&self.known_hosts) {
             if err.kind() != std::io::ErrorKind::NotFound {
                 eprintln!("warning: could not remove {}: {err}", self.known_hosts.display());
@@ -94,15 +108,17 @@ impl Drop for Remote {
 
 impl Remote {
     pub fn new(port: u16, login: Login) -> Self {
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
         let known_hosts = std::env::temp_dir().join(format!(
-            "scenario-ssh-known-hosts-{}-{}-{port}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
+            "scenario-ssh-known-hosts-{pid}-{seq}-{port}"
         ));
+        let control_path = PathBuf::from(format!("/tmp/rs-{pid}-{seq}-{port}.sock"));
         Self {
             port,
             login,
             known_hosts,
+            control_path,
         }
     }
 
@@ -117,6 +133,11 @@ impl Remote {
             .args(["-o", "StrictHostKeyChecking=accept-new"])
             .arg("-o")
             .arg(format!("UserKnownHostsFile={}", self.known_hosts.display()))
+            // Reuse one authenticated SSH session across commands on this Remote.
+            .args(["-o", "ControlMaster=auto"])
+            .arg("-o")
+            .arg(format!("ControlPath={}", self.control_path.display()))
+            .args(["-o", "ControlPersist=300"])
             // Keeps ssh's own notices out of command output (a command's JSON).
             .args(["-o", "LogLevel=ERROR"])
             // A loaded guest can take more than five seconds to send sshd's banner while
@@ -236,7 +257,7 @@ impl Guest for Remote {
                 child.wait().context("waiting for the stopped ssh")?;
                 break None;
             }
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(10));
         };
         let output = stdout.join().unwrap_or_default();
         let stderr = stderr.join().unwrap_or_default();
