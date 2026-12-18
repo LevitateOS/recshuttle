@@ -138,6 +138,8 @@ impl Remote {
             .arg("-o")
             .arg(format!("ControlPath={}", self.control_path.display()))
             .args(["-o", "ControlPersist=300"])
+            .args(["-o", "ServerAliveInterval=5"])
+            .args(["-o", "ServerAliveCountMax=2"])
             // Keeps ssh's own notices out of command output (a command's JSON).
             .args(["-o", "LogLevel=ERROR"])
             // A loaded guest can take more than five seconds to send sshd's banner while
@@ -158,6 +160,22 @@ impl Remote {
 
     fn destination(&self) -> String {
         format!("{}@{HOSTFWD_ADDRESS}", self.login.user)
+    }
+
+    fn reset_control_master(&self) {
+        if self.control_path.exists() {
+            let _ = Command::new("ssh")
+                .args(["-F", "/dev/null"])
+                .arg("-o")
+                .arg(format!("ControlPath={}", self.control_path.display()))
+                .args(["-O", "exit"])
+                .arg(self.destination())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let _ = std::fs::remove_file(&self.control_path);
+        }
     }
 
     /// Run `remote_cmd` and return its stdout, failing unless it exits 0
@@ -262,10 +280,14 @@ impl Guest for Remote {
         let output = stdout.join().unwrap_or_default();
         let stderr = stderr.join().unwrap_or_default();
         let Some(status) = status else {
+            self.reset_control_master();
             return Ok(Outcome::TimedOut { partial: output });
         };
         match status.code() {
-            Some(255) => bail!("ssh to guest port {} failed: {}", self.port, stderr.trim()),
+            Some(255) => {
+                self.reset_control_master();
+                bail!("ssh to guest port {} failed: {}", self.port, stderr.trim())
+            }
             Some(code) => Ok(Outcome::Exited { code, output, stderr }),
             None => bail!("ssh to guest port {} was killed by a signal ({status})", self.port),
         }
